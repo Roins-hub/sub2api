@@ -1,0 +1,142 @@
+name: pr1135-ccswitch-evidence
+
+# Evidence for ranxi2001/sub2api#1135: sub2api link -> real CC Switch import/switch ->
+# live Codex files -> Codex app-server model/list against a local mock.
+# Fictional keys only; no production or paid requests.
+
+on:
+  push:
+    branches: [evidence/pr1135-ccswitch]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SUB2API_REPO: ranxi2001/sub2api
+  SUB2API_BEFORE: 7b14ecbde95cb294b4b2bdbd18d1dc43cf02dcc4 # production base of #1135
+  SUB2API_AFTER: 4f009e828b28872c5d76b278d508c2f1f2db0b76 # #1135 head
+  CCSWITCH_SHA: 64c9fb44ada69bc932381a09f0e4403af86a3f85
+  CODEX_VERSION: 0.172.0
+  CODEX_MODELS_TAG: rust-v0.172.0
+
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness-repo
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SUB2API_REPO }}
+          ref: ${{ env.SUB2API_AFTER }}
+          path: sub2api
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: farion1231/cc-switch
+          ref: ${{ env.CCSWITCH_SHA }}
+          path: ccswitch
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Generate import links (base and PR head)
+        working-directory: sub2api/frontend
+        run: |
+          set -euxo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out/links"
+          npx -y pnpm@10.34.9 install --frozen-lockfile
+          cp "$GITHUB_WORKSPACE/harness-repo/harness/gen-link.spec.ts" src/utils/__tests__/pr1135-gen-link.spec.ts
+          git diff --exit-code "$SUB2API_AFTER" -- src/utils/ccswitchImport.ts
+          PR1135_LINK_OUT="$GITHUB_WORKSPACE/out/links/after.txt" npx vitest run src/utils/__tests__/pr1135-gen-link.spec.ts
+          curl -fsSL "https://raw.githubusercontent.com/$SUB2API_REPO/$SUB2API_BEFORE/frontend/src/utils/ccswitchImport.ts" -o src/utils/ccswitchImport.ts
+          PR1135_LINK_OUT="$GITHUB_WORKSPACE/out/links/before.txt" npx vitest run src/utils/__tests__/pr1135-gen-link.spec.ts
+          git checkout -- src/utils/ccswitchImport.ts
+          for f in before after; do
+            python3 - "$GITHUB_WORKSPACE/out/links/$f.txt" > "$GITHUB_WORKSPACE/out/links/$f.decoded.txt" <<'EOF'
+          import base64, json, sys, urllib.parse
+          link = open(sys.argv[1]).read().strip()
+          q = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query)
+          for k, v in q.items():
+              if k not in ("config", "usageScript"):
+                  print(f"{k} = {v[0]}")
+          cfg = json.loads(base64.b64decode(q["config"][0]).decode())
+          print("--- embedded auth:", json.dumps(cfg["auth"]))
+          print("--- embedded config.toml:")
+          print(cfg["config"])
+          EOF
+          done
+          cat "$GITHUB_WORKSPACE"/out/links/*.decoded.txt
+
+      - name: Install Rust toolchain pinned by CC Switch
+        run: |
+          set -eux
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' ccswitch/rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          rustup default "$channel"
+          rustc --version
+
+      - name: Install Linux system deps (same as CC Switch CI)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config libssl-dev \
+            libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev \
+            || sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.0-dev
+          sudo apt-get install -y --no-install-recommends libsoup-3.0-dev \
+            || sudo apt-get install -y --no-install-recommends libsoup2.4-dev
+          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - name: CC Switch import + switch for each prior Codex login state
+        env:
+          PR1135_OUT: ${{ github.workspace }}/out/ccswitch-live
+          PR1135_LINK_BEFORE: ${{ github.workspace }}/out/links/before.txt
+          PR1135_LINK_AFTER: ${{ github.workspace }}/out/links/after.txt
+          PR1135_CHATGPT_AUTH: ${{ github.workspace }}/out/fixtures/chatgpt-auth.json
+        run: |
+          set -euxo pipefail
+          mkdir -p out/fixtures "$PR1135_OUT"
+          python3 harness-repo/harness/make_chatgpt_auth.py "$PR1135_CHATGPT_AUTH"
+          cp harness-repo/harness/pr1135_evidence.rs ccswitch/src-tauri/tests/integration/pr1135_evidence.rs
+          echo 'mod pr1135_evidence;' >> ccswitch/src-tauri/tests/integration/main.rs
+          cargo test --manifest-path ccswitch/src-tauri/Cargo.toml --test integration pr1135 \
+            -- --nocapture --test-threads=1 2>&1 | tee out/ccswitch-cargo-test.log
+          find "$PR1135_OUT" -type f | sort
+
+      - name: Codex app-server model/list against each live config
+        run: |
+          set -euxo pipefail
+          npm install -g "@openai/codex@$CODEX_VERSION"
+          codex --version | tee out/codex-version.txt
+          curl -fsSL "https://raw.githubusercontent.com/openai/codex/$CODEX_MODELS_TAG/codex-rs/models-manager/models.json" -o out/fixtures/models.json
+          python3 harness-repo/harness/run_codex.py out/ccswitch-live out/fixtures/models.json "$(command -v codex)" out/codex-runs | tee out/codex-runs.log
+          cat out/codex-runs/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record versions
+        if: always()
+        run: |
+          {
+            echo "sub2api before: $SUB2API_BEFORE"
+            echo "sub2api after:  $SUB2API_AFTER"
+            echo "cc-switch:      $CCSWITCH_SHA"
+            echo "codex npm:      $CODEX_VERSION ($(codex --version 2>/dev/null || echo n/a))"
+            echo "codex models.json tag: $CODEX_MODELS_TAG"
+            echo "rustc:          $(rustc --version)"
+            echo "node:           $(node --version)"
+            echo "runner:         $ImageOS $ImageVersion"
+          } | tee out/versions.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr1135-ccswitch-evidence
+          path: out/
+          retention-days: 90
