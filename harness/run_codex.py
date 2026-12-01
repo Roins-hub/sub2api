@@ -110,7 +110,8 @@ for scenario in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
     shutil.rmtree(home, ignore_errors=True)
 
     catalog_reqs = [r for r in reqs if "/models" in r["path"]]
-    auth = catalog_reqs[0]["headers"].get("Authorization") if catalog_reqs else None
+    headers = {k.lower(): v for k, v in catalog_reqs[0]["headers"].items()} if catalog_reqs else {}
+    auth = headers.get("authorization")
     data = (result or {}).get("result", {}).get("data") if result and "result" in result else None
     link, preserve, prior = name.split("__")
     rows.append({
@@ -118,7 +119,7 @@ for scenario in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
         "live_files": sorted(f for f in ("config.toml", "auth.json") if (scenario / f).exists()),
         "catalog_requests": len(catalog_reqs),
         "catalog_credential": label(auth) if catalog_reqs else "(no catalog request)",
-        "chatgpt_account_id_header": bool(catalog_reqs and "chatgpt-account-id" in {k.lower() for k in catalog_reqs[0]["headers"]}),
+        "chatgpt_account_id_header": "chatgpt-account-id" in headers,
         "model_list_count": len(data) if isinstance(data, list) else None,
         "model_list_error": (result or {}).get("error") if result else "no response",
     })
